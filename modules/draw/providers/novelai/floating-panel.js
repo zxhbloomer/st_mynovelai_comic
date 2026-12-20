@@ -153,6 +153,10 @@ const STYLES = `
     transition: all 0.35s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
+.nd-float:not(.nd-floating-global):not(.working):not(.cooldown):not(.success):not(.partial):not(.error) .nd-capsule {
+    min-width: 160px;
+}
+
 .nd-float:hover .nd-capsule {
     background: var(--nd-bg-hover);
     border-color: var(--nd-border-hover);
