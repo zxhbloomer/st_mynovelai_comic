@@ -1,9 +1,4 @@
 import { openDrawFocusDialog } from '../../shared/draw-focus-dialog.js';
-import { createComicReader, getLastReaderPosition, isComicReaderOpen } from '../../shared/comic-reader.js';
-import { showGenerationOverlay, hideGenerationOverlay } from '../../shared/generation-overlay.js';
-import { getStoryFloors, buildReaderFloor } from '../../shared/comic-reader-model.js';
-import { getPreviewDisplayUrl, subscribeGalleryCacheChanges } from '../../shared/gallery-cache.js';
-import { createDrawImageSlotRegex } from '../../shared/image-marker-syntax.js';
 import { ComicReaderStorage } from '../../../../core/server-storage.js';
 import { createReaderStateStore } from '../../shared/comic-reader-storage.js';
 ﻿// floating-panel.js
@@ -106,8 +101,6 @@ let $floatingCache = {};
 // 通用状态
 let stylesInjected = false;
 let drawRunActivityDispose = null;
-let activeComicReader = null;
-let comicReaderOpenRequest = 0;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 样式 - 统一样式（楼层+悬浮共用）
@@ -223,7 +216,6 @@ const STYLES = `
     padding: 0 12px;
 }
 .nd-btn-clear { flex: 0 0 auto; min-width: 70px; font-size: 12px; padding: 0 10px; }
-.nd-float:not(.nd-floating-global) .nd-btn-reader { flex: 0 0 auto; min-width: 78px; font-size: 12px; padding: 0 10px; }
 .nd-sep { flex-shrink: 0; }
 .nd-btn-draw:hover { background: rgba(255, 255, 255, 0.12); }
 .nd-btn-draw:active { transform: scale(0.92); }
@@ -634,9 +626,7 @@ function createFloorPanelElement(messageId) {
     const clearBtn = createEl('button', 'nd-btn-draw nd-btn-clear nd-clear-floor-images', '清空图片');
     clearBtn.type = 'button';
     clearBtn.title = '清空本楼层图片';
-    const readerBtn = createEl('button', 'nd-btn-draw nd-btn-reader', '阅读漫画');
-    readerBtn.type = 'button';
-    layerIdle.append(drawBtn, sep, clearBtn, createEl('div', 'nd-sep'), readerBtn, createEl('div', 'nd-sep'), menuBtn);
+    layerIdle.append(drawBtn, sep, clearBtn, createEl('div', 'nd-sep'), menuBtn);
 
     const layerActive = createEl('div', 'nd-layer nd-layer-active');
     layerActive.append(
@@ -1046,11 +1036,6 @@ function bindFloorPanelEvents(panelData) {
         handleFloorDrawClick(messageId);
     });
 
-    el.querySelector('.nd-btn-reader')?.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        try { await openComicReaderForFloor(messageId); } catch (error) { toastr?.error?.(error.message || String(error)); }
-    });
-
     el.querySelector('.nd-btn-menu')?.addEventListener('click', (e) => {
         e.stopPropagation();
         el.classList.remove('show-detail');
@@ -1153,15 +1138,6 @@ async function toggleQuickAutoMode() {
     );
 }
 
-async function handleReaderRegenerate(messageId) {
-    const focus = await openDrawFocusDialog({ messageId });
-    if (focus === null) return;
-    await clearComicFloor(messageId);
-    showGenerationOverlay('正在生成中，请勿关闭页面');
-    try {
-        await generateAndInsertImages({ messageId, ...focus, forceRegenerate: true, onStateChange: (state, data, liveId) => setStateForMessage(liveId, state, data) });
-    } finally { hideGenerationOverlay(); }
-}
 async function clearComicFloor(messageId) {
     const ctx = getContext();
     const chatId = String(ctx.chatId);
@@ -1178,53 +1154,6 @@ async function clearComicFloor(messageId) {
     if (String(getContext().chatId) !== chatId || getContext().chat?.[messageId] !== message
         || (message?.swipe_id ?? 0) !== swipeIndex) throw new Error('聊天或楼层版本已变化，已停止清理');
     return clearFloorImageSlots({ messageId, getContext, removeSlot: removeChatImageSlot });
-}
-async function openComicReaderForFloor(messageId) {
-    const requestId = ++comicReaderOpenRequest;
-    activeComicReader?.close();
-    activeComicReader = null;
-    const ctx = getContext();
-    const chatId = String(ctx?.chatId || ctx?.chat?.id || ctx?.chat?.name || 'current');
-    const stateStore = createReaderStateStore(ComicReaderStorage);
-    const savedState = await stateStore.load(chatId).catch(() => null);
-    if (requestId !== comicReaderOpenRequest) return;
-    const getFloors = async () => {
-        const currentState = await stateStore.load(chatId).catch(() => null);
-        const live = getContext();
-        if (String(live?.chatId || live?.chat?.id || live?.chat?.name || 'current') !== chatId) return [];
-        const floors = await Promise.all(getStoryFloors(live?.chat || []).map(async ({ messageId: id, message }) => {
-            const slots = [...new Set([...String(message.mes ?? message.text ?? '').matchAll(createDrawImageSlotRegex())].map(match => match[1]))];
-            const entries = await Promise.all(slots.map(async slotId => {
-                const display = await resolveRenderPreviewForSlot(message, id, slotId).catch(() => null);
-                if (!display) return null;
-                const preview = display?.hasData ? display.preview : null;
-                return { slotId, ...(preview || {}), url: preview ? getPreviewDisplayUrl(preview) : '' };
-            }));
-            const floor = buildReaderFloor(message, 'points', { ...(currentState?.floors?.[String(id)] || {}), messageId: id }, entries.filter(Boolean));
-            return { ...floor, generating: Boolean(getGenerationPhase(id)) };
-        }));
-        const current = getContext();
-        return String(current?.chatId || current?.chat?.id || current?.chat?.name || 'current') === chatId ? floors : [];
-    };
-    const reader = createComicReader({ initialPageIndex: savedState?.floors?.[String(messageId)]?.pageIndex || 0, messageId, chatId, getFloors,
-        subscribeChanges: refresh => {
-            const unsubscribe = subscribeGalleryCacheChanges(refresh);
-            // Also observe same-tab chat writebacks, slot removal and generation completion.
-            const timer = setInterval(refresh, 1000);
-            return () => { clearInterval(timer); unsubscribe(); };
-        },
-        onClose: () => { if (activeComicReader === reader) activeComicReader = null; },
-        onError: message => toastr?.error?.(message), onRegenerate: id => handleReaderRegenerate(id), onStateChange: async (state, floor, pageIndex) => {
-        const current = await stateStore.load(chatId).catch(() => null) || { chatId, floors: {}, lastFloorId: null };
-        current.floors ||= {};
-        current.floors[String(floor.messageId)] = { title: floor.chapterTitle === '暂无标题' ? '' : floor.chapterTitle,
-            summary: floor.summary === '暂无简介' ? '' : floor.summary, pageIndex };
-        current.lastFloorId = String(floor.messageId);
-        await stateStore.save(chatId, current).catch(error => console.warn('[花漫画] 阅读进度保存失败', error));
-    } });
-    await reader.open();
-    if (requestId !== comicReaderOpenRequest) { reader.close(); return; }
-    activeComicReader = reader;
 }
 function mountFloorPanel(messageEl, messageId) {
     if (panelMap.has(messageId)) {
@@ -1616,11 +1545,7 @@ function onFloatingPointerUp(e) {
 }
 
 function routeFloatingClick(target) {
-    if (target.closest('.nd-btn-reader')) {
-        const position = getLastReaderPosition();
-        if (position?.messageId != null) void openComicReaderForFloor(position.messageId);
-        else toastr?.error?.('暂无阅读记录');
-    } else if (target.closest('.nd-btn-draw')) {
+    if (target.closest('.nd-btn-draw')) {
         handleFloatingDrawClick();
     } else if (target.closest('.nd-btn-menu')) {
         floatingEl.classList.remove('show-detail');
@@ -1799,9 +1724,7 @@ function createFloatingButton() {
     const menuBtn = createEl('button', 'nd-btn-menu');
     menuBtn.title = '展开菜单';
     menuBtn.appendChild(createEl('span', 'nd-arrow', '▲'));
-    const readerBtn = createEl('button', 'nd-btn-draw nd-btn-reader', '阅读漫画');
-    readerBtn.type = 'button';
-    layerIdle.append(drawBtn, sep, readerBtn, menuBtn);
+    layerIdle.append(drawBtn, sep, menuBtn);
     const layerActive = createEl('div', 'nd-layer nd-layer-active');
     layerActive.append(
         createEl('span', 'nd-status-icon', '⏳'),
@@ -1834,19 +1757,6 @@ function createFloatingButton() {
 
     $floatingCache.autoToggle?.addEventListener('click', async () => {
         await toggleQuickAutoMode();
-    });
-
-    floatingEl.querySelector('.nd-btn-reader')?.addEventListener('click', async () => {
-        const position = getLastReaderPosition();
-        let messageId = position?.messageId;
-        if (!messageId) {
-            const ctx = getContext();
-            const chatId = String(ctx?.chatId || ctx?.chat?.id || ctx?.chat?.name || 'current');
-            const saved = await ComicReaderStorage.get('chat:' + chatId, null).catch(() => null);
-            messageId = saved?.lastFloorId;
-        }
-        if (messageId == null) { toastr?.error?.('暂无阅读记录'); return; }
-        try { await openComicReaderForFloor(Number(messageId)); } catch (error) { toastr?.error?.(error.message || String(error)); }
     });
 
     floatingEl.querySelector('.nd-settings-btn')?.addEventListener('click', () => {
@@ -1955,8 +1865,6 @@ export function initFloatingPanel() {
 }
 
 export function destroyFloatingPanel() {
-    comicReaderOpenRequest++;
-    activeComicReader?.close();
     drawRunActivityDispose?.();
     drawRunActivityDispose = null;
     panelMap.forEach((data, messageId) => {
